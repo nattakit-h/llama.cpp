@@ -1005,6 +1005,23 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
+    if (weight_copy_stream != nullptr) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaStreamSynchronize(weight_copy_stream));
+        CUDA_CHECK(cudaStreamDestroy(weight_copy_stream));
+    }
+    for (int s = 0; s < 2; ++s) {
+        if (weight_copy_done[s] != nullptr) {
+            CUDA_CHECK(cudaEventDestroy(weight_copy_done[s]));
+        }
+        if (weight_compute_done[s] != nullptr) {
+            CUDA_CHECK(cudaEventDestroy(weight_compute_done[s]));
+        }
+        if (weight_stage_buf[s] != nullptr) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaFree(weight_stage_buf[s]));
+        }
+    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -3037,9 +3054,181 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
 
+// Pinned host shadow cache for secondary-GPU weights streamed into CUDA/HIP during prefill
+struct ggml_cuda_weight_shadow_key {
+    ggml_backend_buffer_t buffer;
+    const void *          data;
+    size_t                nbytes;
+    bool operator==(const ggml_cuda_weight_shadow_key & o) const {
+        return buffer == o.buffer && data == o.data && nbytes == o.nbytes;
+    }
+};
+
+struct ggml_cuda_weight_shadow_key_hash {
+    size_t operator()(const ggml_cuda_weight_shadow_key & k) const {
+        size_t h1 = std::hash<const void *>{}(k.buffer);
+        size_t h2 = std::hash<const void *>{}(k.data);
+        size_t h3 = std::hash<size_t>{}(k.nbytes);
+        return h1 ^ (h2 * 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2)) ^ (h3 << 1);
+    }
+};
+
+struct ggml_cuda_weight_shadow_cache {
+    std::mutex mutex;
+    std::unordered_map<ggml_cuda_weight_shadow_key, void *, ggml_cuda_weight_shadow_key_hash> map;
+    bool cb_registered = false;
+
+    static ggml_cuda_weight_shadow_cache & instance() {
+        static ggml_cuda_weight_shadow_cache cache;
+        return cache;
+    }
+
+    static void on_buffer_free(ggml_backend_buffer_t buf) {
+        auto & c = instance();
+        std::lock_guard<std::mutex> lock(c.mutex);
+        for (auto it = c.map.begin(); it != c.map.end(); ) {
+            if (it->first.buffer == buf) {
+                if (it->second != nullptr) {
+                    (void) cudaFreeHost(it->second);
+                }
+                it = c.map.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void * get_or_populate(const ggml_tensor * src) {
+        if (src == nullptr || src->view_src != nullptr || src->buffer == nullptr) {
+            return nullptr;
+        }
+        const size_t nbytes = ggml_nbytes(src);
+        if (nbytes == 0) {
+            return nullptr;
+        }
+        ggml_cuda_weight_shadow_key key{ src->buffer, src->data, nbytes };
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!cb_registered) {
+                ggml_backend_register_buffer_free_cb(&on_buffer_free);
+                cb_registered = true;
+            }
+            auto it = map.find(key);
+            if (it != map.end()) {
+                return it->second;
+            }
+        }
+
+        void * pinned = nullptr;
+        cudaError_t err = cudaMallocHost(&pinned, nbytes);
+        if (err != cudaSuccess || pinned == nullptr) {
+            GGML_LOG_WARN("%s: cudaMallocHost(%zu bytes) failed (%s), falling back\n",
+                __func__, nbytes, cudaGetErrorString(err));
+            return nullptr;
+        }
+        // Populate once from source GPU (e.g., Vulkan1) into pinned host RAM
+        ggml_backend_tensor_get(src, pinned, 0, nbytes);
+
+        std::lock_guard<std::mutex> lock(mutex);
+        auto [it, inserted] = map.emplace(key, pinned);
+        if (!inserted) {
+            (void) cudaFreeHost(pinned);
+            return it->second;
+        }
+        return pinned;
+    }
+};
+
+static bool ggml_cuda_prefill_stream_enabled() {
+    static const bool enabled = []() {
+        const char * v = getenv("GGML_PREFILL_STREAM");
+        return v != nullptr && atoi(v) != 0;
+    }();
+    return enabled;
+}
+
+static void ggml_backend_cuda_prefetch_weight_async(ggml_backend_t backend_dst, const ggml_tensor * src_weight, int slot) {
+    GGML_ASSERT(slot == 0 || slot == 1);
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend_dst->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+
+    const size_t nbytes = ggml_nbytes(src_weight);
+    void * pinned = ggml_cuda_weight_shadow_cache::instance().get_or_populate(src_weight);
+    GGML_ASSERT(pinned != nullptr);
+
+    if (cuda_ctx->weight_copy_stream == nullptr) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&cuda_ctx->weight_copy_stream, cudaStreamNonBlocking));
+    }
+    if (cuda_ctx->weight_copy_done[slot] == nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->weight_copy_done[slot], cudaEventDisableTiming));
+    }
+    if (cuda_ctx->weight_compute_done[slot] == nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->weight_compute_done[slot], cudaEventDisableTiming));
+    }
+
+    if (cuda_ctx->weight_stage_cap[slot] < nbytes) {
+        // Rare one-time growth to max weight tensor size (~96 MiB)
+        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->weight_copy_stream));
+        if (cuda_ctx->weight_stage_buf[slot] != nullptr) {
+            CUDA_CHECK(cudaFree(cuda_ctx->weight_stage_buf[slot]));
+            cuda_ctx->weight_stage_buf[slot] = nullptr;
+            cuda_ctx->weight_stage_cap[slot] = 0;
+        }
+        const size_t alloc_bytes = GGML_PAD(nbytes, 1024 * 1024);
+        CUDA_CHECK(cudaMalloc(&cuda_ctx->weight_stage_buf[slot], alloc_bytes));
+        cuda_ctx->weight_stage_cap[slot] = alloc_bytes;
+        cuda_ctx->weight_compute_recorded[slot] = false;
+    }
+
+    if (cuda_ctx->weight_compute_recorded[slot]) {
+        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->weight_copy_stream, cuda_ctx->weight_compute_done[slot], 0));
+    }
+
+    CUDA_CHECK(cudaMemcpyAsync(cuda_ctx->weight_stage_buf[slot], pinned, nbytes, cudaMemcpyHostToDevice, cuda_ctx->weight_copy_stream));
+    CUDA_CHECK(cudaEventRecord(cuda_ctx->weight_copy_done[slot], cuda_ctx->weight_copy_stream));
+}
+
+static void * ggml_backend_cuda_acquire_prefetched_weight(ggml_backend_t backend_dst, const ggml_tensor * src_weight, int slot) {
+    GGML_UNUSED(src_weight);
+    GGML_ASSERT(slot == 0 || slot == 1);
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend_dst->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+
+    CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->weight_copy_done[slot], 0));
+    cuda_ctx->streaming_weight_active = true;
+    return cuda_ctx->weight_stage_buf[slot];
+}
+
+static void ggml_backend_cuda_release_prefetched_weight(ggml_backend_t backend_dst, int slot) {
+    GGML_ASSERT(slot == 0 || slot == 1);
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend_dst->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+
+    CUDA_CHECK(cudaEventRecord(cuda_ctx->weight_compute_done[slot], cuda_ctx->stream()));
+    cuda_ctx->weight_compute_recorded[slot] = true;
+    cuda_ctx->streaming_weight_active = false;
+}
+
 static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
     ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
     ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
+
+    // Fast pinned host shadow copy for offloaded secondary-GPU weights (e.g. Vulkan1 -> ROCm0)
+    if (ggml_cuda_prefill_stream_enabled() &&
+            !ggml_backend_is_cuda(backend_src) && ggml_backend_is_cuda(backend_dst) &&
+            ggml_backend_buffer_is_cuda(buf_dst) &&
+            src->view_src == nullptr && buf_src != nullptr &&
+            buf_src->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+            !ggml_backend_buffer_is_host(buf_src)) {
+        void * pinned = ggml_cuda_weight_shadow_cache::instance().get_or_populate(src);
+        if (pinned != nullptr) {
+            ggml_backend_cuda_context * cuda_ctx_dst = (ggml_backend_cuda_context *) backend_dst->context;
+            ggml_cuda_set_device(cuda_ctx_dst->device);
+            CUDA_CHECK(cudaMemcpyAsync(dst->data, pinned, ggml_nbytes(dst), cudaMemcpyHostToDevice, cuda_ctx_dst->stream()));
+            return true;
+        }
+    }
 
     if (!ggml_backend_is_cuda(backend_src) || !ggml_backend_is_cuda(backend_dst)) {
         return false;
@@ -3108,6 +3297,9 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+    if (cuda_ctx->weight_copy_stream != nullptr) {
+        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->weight_copy_stream));
+    }
 
     GGML_UNUSED(backend);
 }
@@ -3563,7 +3755,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
-    if (graph->is_enabled()) {
+    if (!cuda_ctx->streaming_weight_active && graph->is_enabled()) {
         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
@@ -3907,6 +4099,9 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
     /* .event_record            = */ ggml_backend_cuda_event_record,
     /* .event_wait              = */ ggml_backend_cuda_event_wait,
     /* .graph_optimize          = */ ggml_backend_cuda_graph_optimize,
+    /* .prefetch_weight_async   = */ ggml_backend_cuda_prefetch_weight_async,
+    /* .acquire_prefetched_weight = */ ggml_backend_cuda_acquire_prefetched_weight,
+    /* .release_prefetched_weight = */ ggml_backend_cuda_release_prefetched_weight,
 };
 
 static ggml_guid_t ggml_backend_cuda_guid() {

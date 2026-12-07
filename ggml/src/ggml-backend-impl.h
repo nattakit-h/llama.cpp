@@ -96,6 +96,9 @@ extern "C" {
     // do not use directly, use ggml_backend_tensor_copy instead
     GGML_API bool ggml_backend_buffer_copy_tensor(const struct ggml_tensor * src, struct ggml_tensor * dst);
 
+    // optional callback invoked right before a backend buffer is freed (used to evict host weight shadow caches)
+    GGML_API void ggml_backend_register_buffer_free_cb(void (*cb)(ggml_backend_buffer_t buffer));
+
     // multi-buffer
     // buffer that contains a collection of buffers
     GGML_API ggml_backend_buffer_t ggml_backend_multi_buffer_alloc_buffer(ggml_backend_buffer_t * buffers, size_t n_buffers);
@@ -172,6 +175,11 @@ extern "C" {
 
         // (optional) sort/optimize the nodes in the graph
         void                      (*graph_optimize)    (ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params);
+
+        // (optional) double-buffered async weight streaming from secondary GPU weights via pinned host shadow cache
+        void                      (*prefetch_weight_async)    (ggml_backend_t backend_dst, const struct ggml_tensor * src_weight, int slot);
+        void *                    (*acquire_prefetched_weight)(ggml_backend_t backend_dst, const struct ggml_tensor * src_weight, int slot);
+        void                      (*release_prefetched_weight)(ggml_backend_t backend_dst, int slot);
     };
 
     struct ggml_backend {

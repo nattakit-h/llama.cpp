@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -254,9 +255,38 @@ const char * ggml_backend_buffer_name(ggml_backend_buffer_t buffer) {
     return ggml_backend_buft_name(ggml_backend_buffer_get_type(buffer));
 }
 
+static std::mutex & ggml_buffer_free_cb_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+static std::vector<void (*)(ggml_backend_buffer_t)> & ggml_buffer_free_cbs() {
+    static std::vector<void (*)(ggml_backend_buffer_t)> cbs;
+    return cbs;
+}
+
+void ggml_backend_register_buffer_free_cb(void (*cb)(ggml_backend_buffer_t buffer)) {
+    std::lock_guard<std::mutex> lock(ggml_buffer_free_cb_mutex());
+    auto & cbs = ggml_buffer_free_cbs();
+    if (std::find(cbs.begin(), cbs.end(), cb) == cbs.end()) {
+        cbs.push_back(cb);
+    }
+}
+
 void ggml_backend_buffer_free(ggml_backend_buffer_t buffer) {
     if (buffer == NULL) {
         return;
+    }
+
+    {
+        std::vector<void (*)(ggml_backend_buffer_t)> cbs_copy;
+        {
+            std::lock_guard<std::mutex> lock(ggml_buffer_free_cb_mutex());
+            cbs_copy = ggml_buffer_free_cbs();
+        }
+        for (auto cb : cbs_copy) {
+            cb(buffer);
+        }
     }
 
     if (buffer->iface.free_buffer != NULL) {
@@ -856,10 +886,13 @@ void ggml_backend_tensor_copy(const struct ggml_tensor * src, struct ggml_tensor
         GGML_LOG_DEBUG("%s: warning: slow copy from %s to %s\n", __func__, ggml_backend_buffer_name(src->buffer), ggml_backend_buffer_name(dst->buffer));
 #endif // NDEBUG
         size_t nbytes = ggml_nbytes(src);
-        void * data = malloc(nbytes);
+        static thread_local std::vector<uint8_t> bounce;
+        if (bounce.size() < nbytes) {
+            bounce.resize(nbytes);
+        }
+        void * data = bounce.data();
         ggml_backend_tensor_get(src, data, 0, nbytes);
         ggml_backend_tensor_set(dst, data, 0, nbytes);
-        free(data);
     }
 }
 
@@ -1348,8 +1381,24 @@ static char causes[GGML_DEFAULT_GRAPH_SIZE*16 + GGML_SCHED_MAX_SPLITS_DEBUG*GGML
 #define GET_CAUSE(node) ""
 #endif
 
+static bool ggml_prefill_stream_enabled() {
+    static const bool enabled = []() {
+        const char * v = getenv("GGML_PREFILL_STREAM");
+        return v != NULL && atoi(v) != 0;
+    }();
+    return enabled;
+}
+
+static int64_t ggml_prefill_stream_min_batch() {
+    static const int64_t min_batch = []() {
+        const char * v = getenv("GGML_PREFILL_STREAM_MIN_BATCH");
+        return (v != NULL && atoi(v) > 0) ? (int64_t) atoi(v) : 32;
+    }();
+    return min_batch;
+}
+
 // returns the backend that should be used for the node based on the current locations
-static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, struct ggml_tensor * tensor) {
+static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, struct ggml_tensor * tensor, bool graph_is_prefill = false) {
     // assign pre-allocated nodes to their backend
     int cur_backend_id = ggml_backend_sched_backend_from_buffer(sched, tensor, tensor);
     if (cur_backend_id != -1) {
@@ -1398,9 +1447,20 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
             if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
                 int src_backend_id = ggml_backend_sched_backend_from_buffer(sched, src, tensor);
                 // check if a backend with higher prio wants to offload the op
-                if (sched->op_offload && src_backend_id == sched->n_backends - 1 && ggml_backend_buffer_is_host(src->buffer)) {
+                bool offload_secondary = false;
+                if (graph_is_prefill && src_backend_id > 0 && src_backend_id < sched->n_backends - 1) {
+                    const int64_t min_b = ggml_prefill_stream_min_batch();
+                    if (tensor->op == GGML_OP_MUL_MAT) {
+                        offload_secondary = (tensor->ne[1] >= min_b);
+                    } else if (tensor->op == GGML_OP_MUL || tensor->op == GGML_OP_ADD || tensor->op == GGML_OP_SCALE) {
+                        // Keep 1D norm/scale weights (attn_norm, q/k_norm, post_norm, ffn_norm, layer_output_scale) on ROCm0 during prefill
+                        offload_secondary = (ggml_nbytes(src) < (1024 * 1024));
+                    }
+                }
+                if (sched->op_offload && ((src_backend_id == sched->n_backends - 1 && ggml_backend_buffer_is_host(src->buffer)) || offload_secondary)) {
                     for (int b = 0; b < src_backend_id; b++) {
-                        if (ggml_backend_supports_op(sched->backends[b], tensor) && ggml_backend_offload_op(sched->backends[b], tensor)) {
+                        if (ggml_backend_supports_op(sched->backends[b], tensor) &&
+                                (offload_secondary || ggml_backend_offload_op(sched->backends[b], tensor))) {
                             SET_CAUSE(tensor, "1.off");
                             return b;
                         }
@@ -1515,22 +1575,39 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     graph->uid = ggml_graph_next_uid();
 
+    bool graph_is_prefill = false;
+    if (ggml_prefill_stream_enabled() && sched->op_offload) {
+        const int64_t min_b = ggml_prefill_stream_min_batch();
+        for (int i = 0; i < graph->n_nodes; i++) {
+            const struct ggml_tensor * node = graph->nodes[i];
+            if (node->op == GGML_OP_MUL_MAT && node->ne[1] >= min_b) {
+                graph_is_prefill = true;
+                break;
+            }
+        }
+    }
+
     // pass 1: assign backends to ops with pre-allocated inputs
     for (int i = 0; i < graph->n_leafs; i++) {
         struct ggml_tensor * leaf = graph->leafs[i];
         int * leaf_backend_id = &tensor_backend_id(leaf);
         // do not overwrite user assignments
         if (*leaf_backend_id == -1) {
-            *leaf_backend_id = ggml_backend_sched_backend_id_from_cur(sched, leaf);
+            *leaf_backend_id = ggml_backend_sched_backend_id_from_cur(sched, leaf, graph_is_prefill);
         }
     }
 
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
         int * node_backend_id = &tensor_backend_id(node);
+        // During prefill weight-streaming, unpin secondary-GPU RMS_NORM nodes so they stay fused with surrounding primary-GPU ops
+        if (graph_is_prefill && *node_backend_id > 0 && *node_backend_id < sched->n_backends - 1 &&
+                node->op == GGML_OP_RMS_NORM && node->buffer == NULL && node->view_src == NULL) {
+            *node_backend_id = -1;
+        }
         // do not overwrite user assignments
         if (*node_backend_id == -1) {
-            *node_backend_id = ggml_backend_sched_backend_id_from_cur(sched, node);
+            *node_backend_id = ggml_backend_sched_backend_id_from_cur(sched, node, graph_is_prefill);
 
 #if 0
             // src
@@ -1764,7 +1841,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     }
                     // check if a weight is on a different and incompatible backend
                     // by starting a new split, the memory of the previously offloaded weights can be reused
-                    if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                    // (for prefill streaming, skip splitting on tiny <1 MiB norm/scale weights to avoid split churn)
+                    if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+                            (!graph_is_prefill || ggml_nbytes(src) >= (1024 * 1024))) {
                         int src_backend_id = tensor_backend_id(src);
                         if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id)) {
                             need_new_split = true;
@@ -2193,6 +2272,16 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         return false;
     }
 
+    // fast path for offloaded secondary-GPU weight copied asynchronously via pinned host shadow cache on split_backend's stream
+    if (ggml_prefill_stream_enabled() &&
+            input->buffer != NULL &&
+            ggml_backend_buffer_get_usage(input->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+            !ggml_backend_buffer_is_host(input->buffer) &&
+            split_backend->iface.cpy_tensor_async &&
+            split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
+        return false;
+    }
+
     // wait for the split backend to finish using the input before overwriting it
     if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
@@ -2284,28 +2373,196 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
 
+    // Identify secondary-GPU weight inputs eligible for double-buffered async prefetching
+    const bool use_prefill_stream = ggml_prefill_stream_enabled() && !sched->callback_eval;
+    std::vector<struct ggml_tensor *> split_stream_weight(sched->n_splits, NULL);
+    std::vector<int> split_next_stream(sched->n_splits, -1);
+    int backend_stream_slot[GGML_SCHED_MAX_BACKENDS] = {};
+
+    if (use_prefill_stream) {
+        int last_stream_split[GGML_SCHED_MAX_BACKENDS];
+        int first_stream_split[GGML_SCHED_MAX_BACKENDS];
+        for (int b = 0; b < GGML_SCHED_MAX_BACKENDS; b++) {
+            last_stream_split[b]  = -1;
+            first_stream_split[b] = -1;
+        }
+
+        for (int s = 0; s < sched->n_splits; s++) {
+            struct ggml_backend_sched_split * sp = &splits[s];
+            ggml_backend_t sb = sched->backends[sp->backend_id];
+            if (sb->iface.prefetch_weight_async == NULL ||
+                sb->iface.acquire_prefetched_weight == NULL ||
+                sb->iface.release_prefetched_weight == NULL) {
+                continue;
+            }
+            struct ggml_tensor * cand = NULL;
+            int cand_count = 0;
+            for (int ii = 0; ii < sp->n_inputs; ii++) {
+                struct ggml_tensor * inp = sp->inputs[ii];
+                if (inp->view_src == NULL &&
+                    inp->buffer != NULL &&
+                    ggml_backend_buffer_get_usage(inp->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+                    !ggml_backend_buffer_is_host(inp->buffer) &&
+                    ggml_nbytes(inp) >= (1024 * 1024) &&
+                    sched->hv_tensor_requires_copy[hash_id(inp)]) {
+                    struct ggml_tensor * cpy = tensor_copy(inp, sp->backend_id, sched->cur_copy);
+                    if (cpy != NULL && cpy->view_src == NULL) {
+                        cand = inp;
+                        cand_count++;
+                    }
+                }
+            }
+            if (cand_count == 1 && cand != NULL) {
+                // Ensure no node in sp->graph is a view of input_cpy (which would capture the old data ptr)
+                struct ggml_tensor * cpy = tensor_copy(cand, sp->backend_id, sched->cur_copy);
+                bool has_view = false;
+                for (int n = 0; n < sp->graph.n_nodes; n++) {
+                    if (sp->graph.nodes[n]->view_src == cpy) {
+                        has_view = true;
+                        break;
+                    }
+                }
+                if (!has_view) {
+                    split_stream_weight[s] = cand;
+                    int b = sp->backend_id;
+                    if (first_stream_split[b] == -1) {
+                        first_stream_split[b] = s;
+                    }
+                    if (last_stream_split[b] != -1) {
+                        split_next_stream[last_stream_split[b]] = s;
+                    }
+                    last_stream_split[b] = s;
+                }
+            }
+        }
+
+        // Kick off async prefetch for the first streamed weight on each backend into slot 0
+        for (int b = 0; b < sched->n_backends; b++) {
+            int fs = first_stream_split[b];
+            if (fs != -1) {
+                sched->backends[b]->iface.prefetch_weight_async(sched->backends[b], split_stream_weight[fs], 0);
+            }
+        }
+    }
+
     int prev_backend_id = -1;
+    static const bool prof_stream = []() { const char * v = getenv("GGML_PREFILL_STREAM_PROFILE"); return v != NULL && atoi(v) != 0; }();
+    int64_t t_rocm_compute = 0, t_vk_compute = 0, t_act_copy = 0, t_wgt_ops = 0, t_sync = 0;
+    int n_rocm_splits = 0, n_vk_splits = 0, n_stream_splits = 0;
+    int64_t t_total_0 = prof_stream ? ggml_time_us() : 0;
 
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
+        struct ggml_tensor * stream_w = split_stream_weight[split_id];
 
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
         if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
+            int64_t ts0 = prof_stream ? ggml_time_us() : 0;
             if (sched->events[prev_backend_id][sched->cur_copy] != NULL) {
                 ggml_backend_event_synchronize(sched->events[prev_backend_id][sched->cur_copy]);
             } else {
                 ggml_backend_synchronize(sched->backends[prev_backend_id]);
             }
+            if (prof_stream) t_sync += ggml_time_us() - ts0;
         }
 
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
+        int64_t tc0 = prof_stream ? ggml_time_us() : 0;
         bool host_read_pending = false;
+
+        // Fast batched cross-GPU copy when a split receives multiple non-weight device inputs from the same backend (e.g. decode K, V, Q from Vulkan1 -> ROCm0)
+        std::vector<bool> input_copied(split->n_inputs, false);
+        if (ggml_prefill_stream_enabled() && split->n_inputs >= 2) {
+            std::vector<int> batch_idxs;
+            ggml_backend_t batch_src_backend = NULL;
+            ggml_backend_buffer_t batch_src_buf = NULL;
+            for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+                struct ggml_tensor * input = split->inputs[input_id];
+                if (input == stream_w || ggml_backend_sched_is_host_weight(input) || !sched->hv_tensor_requires_copy[hash_id(input)]) {
+                    continue;
+                }
+                if (input->flags & GGML_TENSOR_FLAG_INPUT) {
+                    continue;
+                }
+                ggml_backend_buffer_t sbuf = input->view_src ? input->view_src->buffer : input->buffer;
+                if (sbuf == NULL || ggml_backend_buffer_is_host(sbuf) || sbuf->iface.get_tensor_n == NULL) {
+                    continue;
+                }
+                ggml_backend_t sback = ggml_backend_sched_get_tensor_backend(sched, input);
+                if (sback == split_backend) {
+                    continue;
+                }
+                if (batch_src_backend == NULL) {
+                    batch_src_backend = sback;
+                    batch_src_buf = sbuf;
+                    batch_idxs.push_back(input_id);
+                } else if (sback == batch_src_backend && sbuf->buft == batch_src_buf->buft) {
+                    batch_idxs.push_back(input_id);
+                }
+            }
+            if (batch_idxs.size() >= 2) {
+                ggml_backend_synchronize(batch_src_backend);
+                if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+                    ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
+                } else {
+                    ggml_backend_synchronize(split_backend);
+                }
+                size_t total_bytes = 0;
+                std::vector<const struct ggml_tensor *> srcs;
+                std::vector<struct ggml_tensor *> dsts;
+                std::vector<size_t> offsets, sizes;
+                srcs.reserve(batch_idxs.size());
+                dsts.reserve(batch_idxs.size());
+                offsets.reserve(batch_idxs.size());
+                sizes.reserve(batch_idxs.size());
+                for (int idx : batch_idxs) {
+                    struct ggml_tensor * inp = split->inputs[idx];
+                    struct ggml_tensor * cpy = tensor_copy(inp, split_backend_id, sched->cur_copy);
+                    size_t nb = ggml_nbytes(inp);
+                    srcs.push_back(inp);
+                    dsts.push_back(cpy);
+                    offsets.push_back(0);
+                    sizes.push_back(nb);
+                    total_bytes += GGML_PAD(nb, 64);
+                }
+                static thread_local std::vector<uint8_t> batch_bounce;
+                if (batch_bounce.size() < total_bytes) {
+                    batch_bounce.resize(total_bytes);
+                }
+                std::vector<void *> ptrs(batch_idxs.size());
+                size_t off = 0;
+                for (size_t k = 0; k < batch_idxs.size(); k++) {
+                    ptrs[k] = batch_bounce.data() + off;
+                    off += GGML_PAD(sizes[k], 64);
+                }
+                // Single batched Vulkan read for all tensors in this split!
+                batch_src_buf->iface.get_tensor_n(batch_src_buf, srcs.data(), ptrs.data(), offsets.data(), sizes.data(), srcs.size());
+                // Upload all tensors asynchronously onto split_backend stream, then sync once if needed
+                if (split_backend->iface.set_tensor_async != NULL) {
+                    for (size_t k = 0; k < batch_idxs.size(); k++) {
+                        ggml_backend_tensor_set_async(split_backend, dsts[k], ptrs[k], 0, sizes[k]);
+                    }
+                    host_read_pending = true;
+                } else {
+                    for (size_t k = 0; k < batch_idxs.size(); k++) {
+                        ggml_backend_tensor_set(dsts[k], ptrs[k], 0, sizes[k]);
+                    }
+                }
+                for (int idx : batch_idxs) {
+                    input_copied[idx] = true;
+                }
+            }
+        }
+
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id];
+            if (input == stream_w || input_copied[input_id]) {
+                continue;
+            }
             if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
                 host_read_pending |= ggml_backend_sched_copy_input(sched, split, input);
             }
@@ -2314,18 +2571,54 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         if (host_read_pending) {
             ggml_backend_synchronize(split_backend);
         }
+        if (prof_stream) t_act_copy += ggml_time_us() - tc0;
         // after the copies above, which may read host memory reused by the copies of the next split
         // before the weights, whose copy callback may queue large uploads
         ggml_backend_sched_prefetch_inputs(sched, split_id);
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id];
+            if (input == stream_w) {
+                continue;
+            }
             if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
                 ggml_backend_sched_copy_input(sched, split, input);
             }
         }
 
+        struct ggml_tensor * stream_cpy = NULL;
+        void * stream_orig_data = NULL;
+        int cur_slot = 0;
+        if (stream_w != NULL) {
+            int64_t tw0 = prof_stream ? ggml_time_us() : 0;
+            cur_slot = backend_stream_slot[split_backend_id];
+            void * staged_ptr = split_backend->iface.acquire_prefetched_weight(split_backend, stream_w, cur_slot);
+
+            // Overlap DMA of the next streamed weight into the alternate ping-pong slot while this split computes
+            int next_s = split_next_stream[split_id];
+            if (next_s != -1) {
+                split_backend->iface.prefetch_weight_async(split_backend, split_stream_weight[next_s], cur_slot ^ 1);
+            }
+
+            stream_cpy = tensor_copy(stream_w, split_backend_id, sched->cur_copy);
+            stream_orig_data = stream_cpy->data;
+            stream_cpy->data = staged_ptr;
+            if (prof_stream) { t_wgt_ops += ggml_time_us() - tw0; n_stream_splits++; }
+        }
+
         if (!sched->callback_eval) {
+            int64_t tg0 = prof_stream ? ggml_time_us() : 0;
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+            if (stream_w != NULL) {
+                split_backend->iface.release_prefetched_weight(split_backend, cur_slot);
+                stream_cpy->data = stream_orig_data;
+                backend_stream_slot[split_backend_id] = cur_slot ^ 1;
+            }
+            if (prof_stream) {
+                ggml_backend_synchronize(split_backend);
+                int64_t dt = ggml_time_us() - tg0;
+                if (split_backend_id == 0) { t_rocm_compute += dt; n_rocm_splits++; }
+                else if (split_backend_id == 1) { t_vk_compute += dt; n_vk_splits++; }
+            }
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
             }
@@ -2369,6 +2662,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         prev_backend_id = split_backend_id;
+    }
+
+    if (prof_stream && n_stream_splits > 0) {
+        fprintf(stderr, "[PREFILL_PROF] total=%.1fms | ROCm0_compute=%.1fms (%d splits, %d streamed) | Vulkan1_compute=%.1fms (%d splits) | act_copy=%.1fms | wgt_api=%.1fms | sync=%.1fms\n",
+                (ggml_time_us() - t_total_0) / 1000.0, t_rocm_compute / 1000.0, n_rocm_splits, n_stream_splits,
+                t_vk_compute / 1000.0, n_vk_splits, t_act_copy / 1000.0, t_wgt_ops / 1000.0, t_sync / 1000.0);
     }
 
     return GGML_STATUS_SUCCESS;

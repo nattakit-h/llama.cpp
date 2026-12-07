@@ -214,7 +214,15 @@ llama_kv_cache::llama_kv_cache(
         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
 
         if (offload) {
-            auto * dev = model.dev_layer(il);
+            static const bool kv_on_primary = []() {
+                const char * v = getenv("GGML_PREFILL_STREAM_KV0");
+                if (v != nullptr) {
+                    return atoi(v) != 0;
+                }
+                const char * s = getenv("GGML_PREFILL_STREAM");
+                return s != nullptr && atoi(s) != 0;
+            }();
+            auto * dev = kv_on_primary ? model.dev_layer(0) : model.dev_layer(il);
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);

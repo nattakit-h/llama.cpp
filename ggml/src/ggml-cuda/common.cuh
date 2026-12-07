@@ -1471,6 +1471,15 @@ struct ggml_backend_cuda_context {
     std::string name;
     cudaEvent_t copy_event = nullptr;
 
+    // Double-buffered async prefill weight streaming (secondary GPU -> pinned host shadow -> ROCm/CUDA staging)
+    cudaStream_t weight_copy_stream = nullptr;
+    cudaEvent_t  weight_copy_done[2] = {};
+    cudaEvent_t  weight_compute_done[2] = {};
+    bool         weight_compute_recorded[2] = { false, false };
+    void *       weight_stage_buf[2] = {};
+    size_t       weight_stage_cap[2] = {};
+    bool         streaming_weight_active = false;
+
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
