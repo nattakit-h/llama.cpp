@@ -559,13 +559,17 @@ llama_context::llama_context(
 
         // TODO: move these checks to ggml_backend_sched
         // enabling pipeline parallelism in the scheduler increases memory usage, so it is only done when necessary
+        const char * prefill_stream_env = getenv("GGML_PREFILL_STREAM");
+        const bool prefill_stream = prefill_stream_env != nullptr && atoi(prefill_stream_env) != 0;
+
         bool pipeline_parallel =
             model.n_devices() > 1 &&
             model.n_gpu_layers() > model.hparams.n_layer_all &&
             model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
             cparams.offload_kqv &&
             !model.has_tensor_overrides() &&
-            cparams.moe_cache_size == 0; // not supported by the MoE cache
+            cparams.moe_cache_size == 0 && // not supported by the MoE cache
+            !prefill_stream;               // prefill weight-streaming reuses compute buffers across splits
 
         // pipeline parallelism requires support for async compute and events in all devices
         if (pipeline_parallel) {
